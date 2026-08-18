@@ -8,6 +8,7 @@ use crate::models::usage::ModelUsageRecord;
 use anyhow::{Context, Result, bail};
 use mesh_llm_events::terminal_progress::start_spinner;
 use model_artifact::{ModelArtifactFile, select_primary_artifact_file};
+use model_ref::mlx;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -386,6 +387,20 @@ where
     };
     let revision_ref = revision.as_deref().unwrap_or("main");
     let sibling_entries = fetch_repo_sibling_entries(&repo, revision_ref).await?;
+    let sibling_names: Vec<String> = sibling_entries
+        .iter()
+        .map(|(file, _)| file.clone())
+        .collect();
+    let mlx_primaries = mlx::collect_mlx_pack_primaries(&sibling_names);
+    if mlx_primaries.len() > 1 {
+        return Ok(Some(build_mlx_folder_model_details(
+            &repo,
+            revision.as_deref(),
+            &mlx_primaries,
+            &sibling_entries,
+        )));
+    }
+
     let available_bytes = crate::system::hardware::survey().vram_bytes;
     let variants = collect_show_gguf_variants_from_siblings(&sibling_entries, available_bytes);
     if variants.is_empty() {
@@ -441,6 +456,85 @@ where
     }
 
     Ok(Some(out))
+}
+
+fn build_mlx_folder_model_details(
+    repo: &str,
+    revision: Option<&str>,
+    primaries: &[String],
+    sibling_entries: &[(String, Option<u64>)],
+) -> Vec<ModelDetails> {
+    primaries
+        .iter()
+        .map(|file| {
+            let exact_ref = format_huggingface_display_ref(repo, revision, file);
+            let size_label =
+                mlx_pack_size_bytes_from_siblings(file, sibling_entries).map(format_size_bytes);
+            ModelDetails {
+                display_name: mlx::mlx_folder_selector(file)
+                    .unwrap_or("model")
+                    .to_string(),
+                exact_ref,
+                source: "huggingface",
+                kind: artifact_kind_for_file(file),
+                download_url: huggingface_resolve_url(repo, revision, file),
+                size_label,
+                description: None,
+                draft: None,
+                capabilities: ModelCapabilities::default(),
+            }
+        })
+        .collect()
+}
+
+fn mlx_pack_size_bytes_from_siblings(
+    primary_file: &str,
+    siblings: &[(String, Option<u64>)],
+) -> Option<u64> {
+    let folder_prefix = mlx::mlx_path_parent_prefix(primary_file);
+    let shard_prefix = format!("{folder_prefix}model-");
+    let mut total_bytes = 0u64;
+    let mut matched_any = false;
+    for (candidate, size) in siblings {
+        if !candidate.starts_with(&shard_prefix) || !candidate.ends_with(".safetensors") {
+            continue;
+        }
+        matched_any = true;
+        total_bytes = total_bytes.checked_add(size.as_ref().copied()?)?;
+    }
+    matched_any.then_some(total_bytes)
+}
+
+pub fn model_variants_json_payload(
+    model_ref: &str,
+    variants: &[ModelDetails],
+) -> serde_json::Value {
+    let payload_variants: Vec<serde_json::Value> = variants
+        .iter()
+        .map(|variant| {
+            let caps = &variant.capabilities;
+            serde_json::json!({
+                "display_name": variant.display_name,
+                "exact_ref": variant.exact_ref,
+                "source": variant.source,
+                "kind": variant.kind,
+                "download_url": variant.download_url,
+                "size": variant.size_label,
+                "capabilities": {
+                    "text": true,
+                    "multimodal": caps.multimodal_status(),
+                    "vision": caps.vision_status(),
+                    "audio": caps.audio_status(),
+                    "reasoning": caps.reasoning_status(),
+                    "tool_use": caps.tool_use_status(),
+                },
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "model_ref": model_ref,
+        "variants": payload_variants,
+    })
 }
 
 pub(super) fn quant_selector_from_gguf_file(file: &str) -> Option<String> {
@@ -632,10 +726,6 @@ async fn canonicalize_model_ref_input(input: &str) -> Result<String> {
         return Ok(repo);
     }
     Ok(input.to_string())
-}
-
-fn is_split_mlx_first_shard(file: &str) -> bool {
-    model_resolver::is_split_mlx_first_shard(file)
 }
 
 fn select_default_hf_file_from_siblings(siblings: &[String]) -> Option<String> {
@@ -1017,21 +1107,37 @@ pub(crate) async fn resolve_huggingface_file_from_sibling_entries(
         return Ok(file.to_string());
     }
 
-    let revision = revision.unwrap_or("main");
+    let revision_ref = revision.unwrap_or("main");
     let siblings: Vec<String> = sibling_entries.iter().map(|(f, _)| f.clone()).collect();
-    let has_mlx_weights = siblings
-        .iter()
-        .any(|entry| entry == "model.safetensors" || is_split_mlx_first_shard(entry));
+    let mlx_primaries = mlx::collect_mlx_pack_primaries(&siblings);
 
     if file.is_empty() {
         let gguf_only = repo_prefers_gguf_only(repo);
         if gguf_only {
             if let Some(resolved) =
-                select_default_hf_file_fit_aware(repo, Some(revision), sibling_entries).await
+                select_default_hf_file_fit_aware(repo, Some(revision_ref), sibling_entries).await
             {
                 return Ok(resolved);
             }
-            bail!("No GGUF model files found in {repo}@{revision}.");
+            bail!("No GGUF model files found in {repo}@{revision_ref}.");
+        }
+
+        if mlx_primaries.len() > 1 {
+            let folders = mlx_primaries
+                .iter()
+                .map(|primary| {
+                    mlx::mlx_folder_selector(primary)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "root".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Multiple MLX packs found in {repo}@{revision_ref} ({folders}). Pick an explicit folder ref like {repo}:4-bit"
+            );
+        }
+        if mlx_primaries.len() == 1 {
+            return Ok(mlx_primaries[0].clone());
         }
 
         if let Some(resolved) = select_default_hf_file_from_siblings(&siblings) {
@@ -1039,11 +1145,12 @@ pub(crate) async fn resolve_huggingface_file_from_sibling_entries(
         }
 
         if let Some(resolved) =
-            select_default_hf_file_fit_aware(repo, Some(revision), sibling_entries).await
+            select_default_hf_file_fit_aware(repo, Some(revision_ref), sibling_entries).await
         {
             return Ok(resolved);
         }
     }
+    let has_mlx_weights = !mlx_primaries.is_empty();
     if file == "model" && has_mlx_weights {
         bail!(
             "MLX shorthand '/model' is not supported. Use '{repo}' or a full file ref like '{repo}/model.safetensors'."
@@ -1055,7 +1162,7 @@ pub(crate) async fn resolve_huggingface_file_from_sibling_entries(
     }
 
     bail!(
-        "No model file matching stem '{file}' in {repo}@{revision}. Use a full ref like org/repo/file.gguf or org/repo/model.safetensors."
+        "No model file matching stem '{file}' in {repo}@{revision_ref}. Use a full ref like org/repo/file.gguf or org/repo/model.safetensors."
     )
 }
 

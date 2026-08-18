@@ -1,0 +1,14 @@
+{
+  "repo": "chimingw/Qwen3.8-27B-Uncensored-OrcaRouter-MLX-5bit",
+  "siblings": [
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json"
+  ],
+  "size_bytes": {
+    "model-00001-of-00002.safetensors": 500,
+    "model-00002-of-00002.safetensors": 500
+  }
+}

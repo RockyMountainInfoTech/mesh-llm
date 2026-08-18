@@ -5,8 +5,8 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use model_ref::{
-    ModelRef, format_canonical_ref, gguf_matches_quant_selector, normalize_gguf_distribution_id,
-    parse_model_ref, split_gguf_shard_info,
+    ModelRef, format_canonical_ref, gguf_matches_quant_selector, mlx,
+    normalize_gguf_distribution_id, parse_model_ref, split_gguf_shard_info,
 };
 use serde::{Deserialize, Serialize};
 
@@ -168,18 +168,22 @@ fn select_primary_file(
     select_ranked_file(files, |file, lower, basename| {
         if lower == selector_lower || basename == selector_lower {
             Some(0)
-        } else if gguf_matches_quant_selector(&file.path, selector) {
+        } else if mlx::mlx_matches_folder_selector(&file.path, selector)
+            && mlx::is_mlx_primary_weight_file(&file.path)
+        {
             Some(1)
-        } else if basename == safetensors_exact {
+        } else if gguf_matches_quant_selector(&file.path, selector) {
             Some(2)
+        } else if basename == safetensors_exact {
+            Some(3)
         } else if basename.starts_with(&safetensors_split_prefix)
             && basename.ends_with(".safetensors")
         {
-            Some(3)
-        } else if basename == gguf_exact {
             Some(4)
-        } else if basename.starts_with(&gguf_split_prefix) && basename.ends_with(".gguf") {
+        } else if basename == gguf_exact {
             Some(5)
+        } else if basename.starts_with(&gguf_split_prefix) && basename.ends_with(".gguf") {
+            Some(6)
         } else {
             None
         }
@@ -190,6 +194,29 @@ fn select_primary_file(
 }
 
 fn select_default_file(files: &[ModelArtifactFile]) -> Result<ModelArtifactFile> {
+    let mlx_primaries: Vec<&ModelArtifactFile> = files
+        .iter()
+        .filter(|file| mlx::is_mlx_primary_weight_file(&file.path))
+        .collect();
+    if mlx_primaries.len() > 1 {
+        let folders: std::collections::BTreeSet<Option<&str>> = mlx_primaries
+            .iter()
+            .map(|file| mlx::mlx_folder_selector(&file.path))
+            .collect();
+        if folders.len() > 1 {
+            let options = mlx_primaries
+                .iter()
+                .map(|file| {
+                    mlx::mlx_folder_selector(&file.path)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "root".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("multiple MLX packs found ({options}). Pick a folder ref like org/repo:4-bit");
+        }
+    }
+
     select_ranked_file(files, |_file, lower, basename| {
         if basename == "model.safetensors" {
             Some(0)

@@ -2,6 +2,7 @@ use super::*;
 use serde::Deserialize;
 use serial_test::serial;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 struct HfRepoFixture {
@@ -1013,5 +1014,162 @@ fn collect_show_gguf_variants_orders_by_fit_when_memory_known() {
             "model-UD-Q3_K_S.gguf".to_string(),
             "model-UD-Q5_K_M.gguf".to_string(),
         ]
+    );
+}
+
+fn load_orcarouter_mlx_fixture() -> HfRepoFixture {
+    serde_json::from_str(include_str!(
+        "../testdata/orcarouter_qwen3_8_27b_uncensored_mlx.live.json"
+    ))
+    .expect("parse orcarouter MLX fixture")
+}
+
+fn load_chimingw_single_mlx_fixture() -> HfRepoFixture {
+    serde_json::from_str(include_str!(
+        "../testdata/chimingw_qwen3_8_27b_5bit_mlx.live.json"
+    ))
+    .expect("parse chimingw single MLX fixture")
+}
+
+fn mlx_sibling_override(fixture: HfRepoFixture) -> RepoSiblingEntriesOverrideFn {
+    let repo = fixture.repo.clone();
+    let siblings = fixture
+        .siblings
+        .iter()
+        .map(|file| (file.clone(), fixture.size_bytes.get(file).copied()))
+        .collect::<Vec<_>>();
+    Arc::new(move |requested_repo, requested_revision| {
+        if requested_repo == repo && requested_revision == "main" {
+            Some(siblings.clone())
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn mlx_multi_folder_variants_list_startable_folder_refs() {
+    let fixture = load_orcarouter_mlx_fixture();
+    let repo = fixture.repo.clone();
+    let _siblings_guard = RepoSiblingEntriesOverrideGuard::set(mlx_sibling_override(fixture));
+
+    let variants = show_model_variants_with_progress(&repo, |_| {})
+        .await
+        .unwrap()
+        .expect("multi-folder MLX repos should list folder variants");
+
+    let exact_refs: Vec<_> = variants
+        .iter()
+        .map(|variant| variant.exact_ref.clone())
+        .collect();
+    assert_eq!(
+        exact_refs,
+        vec![
+            "orcarouter/Qwen3.8-27B-Uncensored-MLX:2-bit",
+            "orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit",
+            "orcarouter/Qwen3.8-27B-Uncensored-MLX:6-bit",
+            "orcarouter/Qwen3.8-27B-Uncensored-MLX:8-bit",
+        ]
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn mlx_bare_org_repo_refuses_without_folder_pick() {
+    let fixture = load_orcarouter_mlx_fixture();
+    let repo = fixture.repo.clone();
+    let _siblings_guard = RepoSiblingEntriesOverrideGuard::set(mlx_sibling_override(fixture));
+
+    let err = show_exact_model(&repo).await.unwrap_err().to_string();
+    assert!(err.contains("Multiple MLX packs found"));
+}
+
+#[tokio::test]
+#[serial]
+async fn mlx_folder_ref_resolves_and_keeps_exact_ref_stable() {
+    let fixture = load_orcarouter_mlx_fixture();
+    let _siblings_guard = RepoSiblingEntriesOverrideGuard::set(mlx_sibling_override(fixture));
+
+    let four_bit = show_exact_model("orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit")
+        .await
+        .unwrap();
+    assert_eq!(
+        four_bit.exact_ref,
+        "orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit"
+    );
+    assert_eq!(
+        four_bit.download_url,
+        "https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-MLX/resolve/main/4-bit/model-00001-of-00003.safetensors"
+    );
+
+    let eight_bit = show_exact_model("orcarouter/Qwen3.8-27B-Uncensored-MLX:8-bit")
+        .await
+        .unwrap();
+    assert_eq!(
+        eight_bit.exact_ref,
+        "orcarouter/Qwen3.8-27B-Uncensored-MLX:8-bit"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn mlx_folder_download_plans_folder_local_sidecars_and_shards() {
+    let fixture = load_orcarouter_mlx_fixture();
+    let _siblings_guard = RepoSiblingEntriesOverrideGuard::set(mlx_sibling_override(fixture));
+
+    let planned = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+    let _plan_guard = catalog::DownloadPlanObserverGuard::set(Arc::new({
+        let planned = Arc::clone(&planned);
+        move |label, entries| {
+            if label == "orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit" {
+                *planned.lock().unwrap() = entries;
+            }
+        }
+    }));
+    let _download_guard = catalog::set_download_hf_assets_label_override(
+        "orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit".to_string(),
+        Arc::new(|_| {
+            Ok(vec![PathBuf::from(
+                "/tmp/4-bit/model-00001-of-00003.safetensors",
+            )])
+        }),
+    );
+
+    download_exact_ref_with_progress("orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit", false)
+        .await
+        .unwrap();
+
+    let mut planned = planned.lock().unwrap().clone();
+    let mut expected = vec![
+        (true, "4-bit/model-00001-of-00003.safetensors".to_string()),
+        (true, "4-bit/model-00002-of-00003.safetensors".to_string()),
+        (true, "4-bit/model-00003-of-00003.safetensors".to_string()),
+        (true, "4-bit/tokenizer.json".to_string()),
+        (false, "4-bit/tokenizer_config.json".to_string()),
+        (false, "4-bit/chat_template.jinja".to_string()),
+        (false, "4-bit/chat_template.json".to_string()),
+        (false, "4-bit/config.json".to_string()),
+    ];
+    planned.sort();
+    expected.sort();
+    assert_eq!(planned, expected);
+}
+
+#[tokio::test]
+#[serial]
+async fn single_folder_mlx_repo_still_starts_from_bare_org_repo() {
+    let fixture = load_chimingw_single_mlx_fixture();
+    let repo = fixture.repo.clone();
+    let _siblings_guard = RepoSiblingEntriesOverrideGuard::set(mlx_sibling_override(fixture));
+
+    let details = show_exact_model(&repo).await.unwrap();
+    assert_eq!(details.exact_ref, repo);
+    assert_eq!(
+        details.download_url,
+        format!(
+            "https://huggingface.co/{}/resolve/main/model-00001-of-00002.safetensors",
+            repo
+        )
     );
 }

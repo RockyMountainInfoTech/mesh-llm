@@ -9,6 +9,7 @@ use super::{build_hf_tokio_api, capabilities, catalog, remote_catalog};
 use crate::system::hardware;
 use anyhow::{Context, Result};
 use hf_hub::repository::ModelInfo;
+use model_ref::mlx;
 use regex_lite::Regex;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -284,7 +285,7 @@ async fn build_search_hit(
         .iter()
         .map(|sibling| (sibling.rfilename.clone(), sibling.size))
         .collect();
-    let repo_has_mlx_weights = sibling_names.iter().any(|file| is_mlx_weight_file(file));
+    let repo_has_mlx_weights = mlx::mlx_pack_count(&sibling_names) > 0;
     let candidates = collect_repo_artifact_candidates(&sibling_names);
     if candidates.is_empty() {
         return Ok(None);
@@ -514,7 +515,7 @@ fn display_exact_ref(repo: &str, kind: RepoArtifactKind, file: &str) -> String {
             Some(selector) => format!("{repo}:{selector}"),
             None => format!("{repo}/{}", display_ref_file(file)),
         },
-        RepoArtifactKind::Mlx => repo.to_string(),
+        RepoArtifactKind::Mlx => mlx::format_mlx_display_ref(repo, None, file),
     }
 }
 
@@ -550,7 +551,6 @@ fn size_label_from_sibling_entries(
 
 fn collect_repo_artifact_candidates(siblings: &[String]) -> Vec<RepoArtifactCandidate> {
     let mut gguf = Vec::new();
-    let mut mlx = Vec::new();
     for sibling in siblings {
         if sibling.ends_with(".gguf") {
             if is_known_gguf_sidecar(sibling) {
@@ -563,26 +563,6 @@ fn collect_repo_artifact_candidates(siblings: &[String]) -> Vec<RepoArtifactCand
                 kind: RepoArtifactKind::Gguf,
                 file: sibling.clone(),
             });
-            continue;
-        }
-        if sibling == "model.safetensors.index.json" || sibling == "model.safetensors" {
-            if sibling == "model.safetensors.index.json" {
-                continue;
-            }
-            mlx.push(RepoArtifactCandidate {
-                kind: RepoArtifactKind::Mlx,
-                file: sibling.clone(),
-            });
-            continue;
-        }
-        if is_split_mlx_weight_file(sibling) {
-            if !is_split_mlx_first_shard(sibling) {
-                continue;
-            }
-            mlx.push(RepoArtifactCandidate {
-                kind: RepoArtifactKind::Mlx,
-                file: sibling.clone(),
-            });
         }
     }
     gguf.sort_by(|left, right| {
@@ -590,15 +570,15 @@ fn collect_repo_artifact_candidates(siblings: &[String]) -> Vec<RepoArtifactCand
             .cmp(&file_preference_score(&right.file))
             .then_with(|| left.file.cmp(&right.file))
     });
-    mlx.sort_by(|left, right| {
-        mlx_candidate_rank(&left.file)
-            .cmp(&mlx_candidate_rank(&right.file))
-            .then_with(|| left.file.cmp(&right.file))
-    });
-    if !mlx.is_empty() {
-        let best_rank = mlx_candidate_rank(&mlx[0].file);
-        mlx.retain(|candidate| mlx_candidate_rank(&candidate.file) == best_rank);
-    }
+
+    let mlx = mlx::collect_mlx_pack_primaries(siblings)
+        .into_iter()
+        .map(|file| RepoArtifactCandidate {
+            kind: RepoArtifactKind::Mlx,
+            file,
+        })
+        .collect::<Vec<_>>();
+
     gguf.extend(mlx);
     gguf
 }
@@ -622,44 +602,20 @@ fn search_hit_variant_count(
 ) -> Option<usize> {
     match filter {
         SearchArtifactFilter::Gguf => Some(gguf_variant_count_from_candidates(repo, candidates)),
-        SearchArtifactFilter::Mlx => None,
+        SearchArtifactFilter::Mlx => mlx_folder_variant_count_from_candidates(candidates),
     }
 }
 
-fn is_split_mlx_weight_file(file: &str) -> bool {
-    let Some(rest) = file.strip_prefix("model-") else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix(".safetensors") else {
-        return false;
-    };
-    let Some((left, right)) = rest.split_once("-of-") else {
-        return false;
-    };
-    left.len() == 5
-        && right.len() == 5
-        && left.bytes().all(|b| b.is_ascii_digit())
-        && right.bytes().all(|b| b.is_ascii_digit())
+fn mlx_folder_variant_count_from_candidates(candidates: &[RepoArtifactCandidate]) -> Option<usize> {
+    let folder_count = candidates
+        .iter()
+        .filter(|candidate| candidate.kind == RepoArtifactKind::Mlx)
+        .count();
+    (folder_count > 1).then_some(folder_count)
 }
 
 fn is_split_mlx_first_shard(file: &str) -> bool {
-    is_split_mlx_weight_file(file) && file.starts_with("model-00001-of-")
-}
-
-fn is_mlx_weight_file(file: &str) -> bool {
-    file == "model.safetensors" || is_split_mlx_weight_file(file)
-}
-
-fn mlx_candidate_rank(file: &str) -> usize {
-    if file == "model.safetensors" {
-        0
-    } else if is_split_mlx_first_shard(file) {
-        1
-    } else if file == "model.safetensors.index.json" {
-        2
-    } else {
-        3
-    }
+    mlx::is_split_mlx_first_shard_basename(mlx::mlx_weight_basename(file))
 }
 
 #[cfg(test)]
@@ -901,14 +857,22 @@ mod tests {
             ),
             "mlx-community/Llama-3.2-3B-Instruct-4bit"
         );
+        assert_eq!(
+            display_exact_ref(
+                "orcarouter/Qwen3.8-27B-Uncensored-MLX",
+                RepoArtifactKind::Mlx,
+                "4-bit/model-00001-of-00003.safetensors"
+            ),
+            "orcarouter/Qwen3.8-27B-Uncensored-MLX:4-bit"
+        );
     }
 
     #[test]
     fn mlx_identification_requires_weight_files() {
-        assert!(is_mlx_weight_file("model.safetensors"));
-        assert!(is_mlx_weight_file("model-00001-of-00008.safetensors"));
-        assert!(is_mlx_weight_file("model-00008-of-00008.safetensors"));
-        assert!(!is_mlx_weight_file("model.safetensors.index.json"));
+        assert!(mlx::is_mlx_primary_weight_file("model.safetensors"));
+        assert!(mlx::is_mlx_primary_weight_file("model-00001-of-00008.safetensors"));
+        assert!(!mlx::is_mlx_primary_weight_file("model-00008-of-00008.safetensors"));
+        assert!(!mlx::is_mlx_primary_weight_file("model.safetensors.index.json"));
     }
 
     #[test]
