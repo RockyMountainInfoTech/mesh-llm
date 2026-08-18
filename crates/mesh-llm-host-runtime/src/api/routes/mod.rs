@@ -8,6 +8,7 @@ mod mcp;
 mod mesh_hook;
 mod model_interests;
 mod model_targets;
+mod model_variants;
 mod objects;
 mod plugins;
 pub(crate) mod runtime;
@@ -105,6 +106,10 @@ pub(super) const DISPATCH_REQUEST: DispatchRequestFn =
                 }
                 ("GET", "/api/search") => {
                     search::handle(stream, path).await?;
+                    Ok(true)
+                }
+                ("GET", "/api/model-variants") => {
+                    model_variants::handle(stream, path).await?;
                     Ok(true)
                 }
                 ("GET", "/api/model-interests") | ("POST", "/api/model-interests") => {

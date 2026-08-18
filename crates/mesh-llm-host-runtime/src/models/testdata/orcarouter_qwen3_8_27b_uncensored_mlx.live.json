@@ -1,0 +1,37 @@
+{
+  "repo": "orcarouter/Qwen3.8-27B-Uncensored-MLX",
+  "siblings": [
+    "2-bit/config.json",
+    "2-bit/model-00001-of-00003.safetensors",
+    "2-bit/model-00002-of-00003.safetensors",
+    "2-bit/model-00003-of-00003.safetensors",
+    "2-bit/tokenizer.json",
+    "4-bit/config.json",
+    "4-bit/model-00001-of-00003.safetensors",
+    "4-bit/model-00002-of-00003.safetensors",
+    "4-bit/model-00003-of-00003.safetensors",
+    "4-bit/tokenizer.json",
+    "6-bit/config.json",
+    "6-bit/model-00001-of-00003.safetensors",
+    "6-bit/model-00002-of-00003.safetensors",
+    "6-bit/model-00003-of-00003.safetensors",
+    "6-bit/tokenizer.json",
+    "8-bit/config.json",
+    "8-bit/model-00001-of-00003.safetensors",
+    "8-bit/model-00002-of-00003.safetensors",
+    "8-bit/model-00003-of-00003.safetensors",
+    "8-bit/tokenizer.json",
+    "README.md"
+  ],
+  "size_bytes": {
+    "2-bit/model-00001-of-00003.safetensors": 100,
+    "2-bit/model-00002-of-00003.safetensors": 100,
+    "2-bit/model-00003-of-00003.safetensors": 100,
+    "4-bit/model-00001-of-00003.safetensors": 200,
+    "4-bit/model-00002-of-00003.safetensors": 200,
+    "4-bit/model-00003-of-00003.safetensors": 200,
+    "8-bit/model-00001-of-00003.safetensors": 300,
+    "8-bit/model-00002-of-00003.safetensors": 300,
+    "8-bit/model-00003-of-00003.safetensors": 300
+  }
+}

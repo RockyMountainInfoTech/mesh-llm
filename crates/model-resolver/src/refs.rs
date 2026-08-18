@@ -74,21 +74,11 @@ fn parse_model_ref_tuple(input: &str) -> Option<(String, Option<String>, Option<
 }
 
 pub fn is_split_mlx_first_shard(file: &str) -> bool {
-    let Some(rest) = file.strip_prefix("model-") else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix(".safetensors") else {
-        return false;
-    };
-    let Some((left, right)) = rest.split_once("-of-") else {
-        return false;
-    };
-    left == "00001" && right.len() == 5 && right.bytes().all(|byte| byte.is_ascii_digit())
+    model_ref::mlx::is_split_mlx_first_shard_basename(model_ref::mlx::mlx_weight_basename(file))
 }
 
 pub fn is_primary_mlx_weight_file(file: &str) -> bool {
-    let basename = file.rsplit('/').next().unwrap_or(file);
-    basename.eq_ignore_ascii_case("model.safetensors") || is_split_mlx_first_shard(basename)
+    model_ref::mlx::is_mlx_primary_weight_file(file)
 }
 
 pub fn format_huggingface_exact_ref(repo: &str, revision: Option<&str>, file: &str) -> String {
@@ -103,10 +93,7 @@ pub fn format_huggingface_display_ref(repo: &str, revision: Option<&str>, file: 
         return model_ref::format_model_ref(repo, revision, Some(&selector));
     }
     if is_primary_mlx_weight_file(file) {
-        return match revision {
-            Some(revision) => format!("{repo}@{revision}"),
-            None => repo.to_string(),
-        };
+        return model_ref::mlx::format_mlx_display_ref(repo, revision, file);
     }
     format_huggingface_exact_ref(repo, revision, file)
 }

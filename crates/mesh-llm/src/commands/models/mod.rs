@@ -275,6 +275,7 @@ pub async fn run_model_show(model_ref: &str, json_output: bool) -> Result<()> {
         );
     }
     let is_gguf = model_kind_code(details.kind) == "gguf";
+    let is_mlx = model_kind_code(details.kind) == "mlx";
     let variants = if is_gguf {
         let variants_started = Instant::now();
         if interactive {
@@ -314,6 +315,28 @@ pub async fn run_model_show(model_ref: &str, json_output: bool) -> Result<()> {
         } else if interactive {
             eprintln!(
                 "✅ No GGUF variants for this ref ({:.1}s)",
+                variants_started.elapsed().as_secs_f32()
+            );
+        }
+        variants
+    } else if is_mlx {
+        let variants_started = Instant::now();
+        if interactive {
+            eprintln!("🔎 Fetching MLX folder variants from Hugging Face...");
+        }
+        let variants = show_model_variants_with_progress(&details.exact_ref, |_| {})
+            .await?;
+        if let Some(variants) = &variants {
+            if interactive {
+                eprintln!(
+                    "✅ Fetched {} MLX folder variants ({:.1}s)",
+                    variants.len(),
+                    variants_started.elapsed().as_secs_f32()
+                );
+            }
+        } else if interactive {
+            eprintln!(
+                "✅ No MLX folder variants for this ref ({:.1}s)",
                 variants_started.elapsed().as_secs_f32()
             );
         }

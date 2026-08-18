@@ -11,6 +11,7 @@ use mesh_llm_events::terminal_progress::{
     SpinnerHandle, clear_stderr_line, ratio_complete_u64, render_inline_progress_bar, start_spinner,
 };
 use mesh_llm_events::{ModelProgressStatus, OutputEvent, emit_event, interactive_tui_active};
+use model_ref::mlx;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::io::Write;
@@ -73,54 +74,32 @@ fn expand_split_asset(asset: &HfAsset) -> Result<Vec<HfAsset>> {
 
 fn is_mlx_primary_asset(file: &str) -> bool {
     matches!(file, "model.safetensors" | "model.safetensors.index.json")
-        || is_split_mlx_first_shard_file(file)
-}
-
-/// Returns true if `file` is the first shard of a sharded MLX safetensors set,
-/// i.e. `model-00001-of-NNNNN.safetensors`.
-fn is_split_mlx_first_shard_file(file: &str) -> bool {
-    let Some(rest) = file.strip_prefix("model-") else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix(".safetensors") else {
-        return false;
-    };
-    let Some((left, right)) = rest.split_once("-of-") else {
-        return false;
-    };
-    left == "00001" && right.len() == 5 && right.bytes().all(|b| b.is_ascii_digit())
+        || mlx::is_mlx_primary_weight_file(file)
+        || (mlx::mlx_weight_basename(file) == "model.safetensors.index.json"
+            && mlx::mlx_folder_selector(file).is_some())
 }
 
 /// Expands a first-shard MLX ref (`model-00001-of-NNNNN.safetensors`) into the
 /// full list of shard assets without needing to download the index.
 fn expand_split_mlx_first_shard(asset: &HfAsset) -> Vec<HfAsset> {
-    let Some(rest) = asset.file.strip_prefix("model-00001-of-") else {
-        return Vec::new();
-    };
-    let Some(total_str) = rest.strip_suffix(".safetensors") else {
-        return Vec::new();
-    };
-    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Vec::new();
-    }
-    let Ok(count): Result<u32> = total_str.parse().map_err(anyhow::Error::from) else {
-        return Vec::new();
-    };
-    (1..=count)
-        .map(|index| HfAsset {
+    mlx::expand_split_mlx_first_shard_paths(&asset.file, &asset.repo, &asset.revision)
+        .into_iter()
+        .map(|file| HfAsset {
             repo: asset.repo.clone(),
             revision: asset.revision.clone(),
-            file: format!("model-{index:05}-of-{total_str}.safetensors"),
+            file,
         })
         .collect()
 }
 
 fn mlx_sidecar_assets(asset: &HfAsset) -> Vec<(bool, HfAsset)> {
+    let folder_prefix = mlx::mlx_path_parent_prefix(&asset.file);
     [
         (true, "tokenizer.json"),
         (false, "tokenizer_config.json"),
         (false, "chat_template.jinja"),
         (false, "chat_template.json"),
+        (false, "config.json"),
     ]
     .into_iter()
     .map(|(required, file)| {
@@ -129,7 +108,7 @@ fn mlx_sidecar_assets(asset: &HfAsset) -> Vec<(bool, HfAsset)> {
             HfAsset {
                 repo: asset.repo.clone(),
                 revision: asset.revision.clone(),
-                file: file.to_string(),
+                file: format!("{folder_prefix}{file}"),
             },
         )
     })
@@ -886,16 +865,18 @@ fn initial_download_plan_for_assets(
     assets: Vec<HfAsset>,
 ) -> Result<std::collections::BTreeSet<(bool, HfAsset)>> {
     let mut download_plan = std::collections::BTreeSet::new();
-    let mut config_repos = std::collections::BTreeSet::new();
+    let mut gguf_config_repos = std::collections::BTreeSet::new();
 
     for asset in assets {
         for expanded in expand_split_asset(&asset)? {
-            config_repos.insert((expanded.repo.clone(), expanded.revision.clone()));
+            if expanded.file.ends_with(".gguf") {
+                gguf_config_repos.insert((expanded.repo.clone(), expanded.revision.clone()));
+            }
             download_plan.insert((true, expanded));
         }
     }
 
-    for (repo, revision) in config_repos {
+    for (repo, revision) in gguf_config_repos {
         download_plan.insert((
             false,
             HfAsset {
@@ -904,6 +885,20 @@ fn initial_download_plan_for_assets(
                 file: "config.json".to_string(),
             },
         ));
+    }
+
+    let mlx_primaries = download_plan
+        .iter()
+        .filter(|(required, asset)| *required && is_mlx_primary_asset(&asset.file))
+        .map(|(_, asset)| asset.clone())
+        .collect::<Vec<_>>();
+    for asset in mlx_primaries {
+        for sidecar in mlx_sidecar_assets(&asset) {
+            download_plan.insert(sidecar);
+        }
+        for shard in expand_split_mlx_first_shard(&asset) {
+            download_plan.insert((true, shard));
+        }
     }
 
     Ok(download_plan)
@@ -1084,7 +1079,7 @@ mod tests {
             file: "model.safetensors".to_string(),
         };
         let sidecars = mlx_sidecar_assets(&asset);
-        assert_eq!(sidecars.len(), 4);
+        assert_eq!(sidecars.len(), 5);
         assert!(sidecars[0].0);
         assert_eq!(sidecars[0].1.file, "tokenizer.json");
         assert!(
@@ -1330,20 +1325,20 @@ mod tests {
 
     #[test]
     fn is_split_mlx_first_shard_file_identifies_correct_patterns() {
-        assert!(is_split_mlx_first_shard_file(
+        assert!(mlx::is_split_mlx_first_shard_basename(
             "model-00001-of-00004.safetensors"
         ));
-        assert!(is_split_mlx_first_shard_file(
-            "model-00001-of-00048.safetensors"
+        assert!(mlx::is_split_mlx_first_shard_basename(
+            mlx::mlx_weight_basename("4-bit/model-00001-of-00048.safetensors")
         ));
-        assert!(!is_split_mlx_first_shard_file(
+        assert!(!mlx::is_split_mlx_first_shard_basename(
             "model-00002-of-00004.safetensors"
         ));
-        assert!(!is_split_mlx_first_shard_file("model.safetensors"));
-        assert!(!is_split_mlx_first_shard_file(
+        assert!(!mlx::is_split_mlx_first_shard_basename("model.safetensors"));
+        assert!(!mlx::is_split_mlx_first_shard_basename(
             "model.safetensors.index.json"
         ));
-        assert!(!is_split_mlx_first_shard_file("model-00001-of-00004.gguf"));
+        assert!(!mlx::is_split_mlx_first_shard_basename("model-00001-of-00004.gguf"));
     }
 
     #[test]
